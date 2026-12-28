@@ -735,11 +735,6 @@ function initializeAttendance() {
 
 document.addEventListener("DOMContentLoaded", initializeAttendance);
 
-
-/* =========================
-   PAYROLL MANAGEMENT
-========================= */
-
 async function loadPayrollEmployees() {
     const select = document.getElementById("payrollEmployee");
     if (!select) return;
@@ -975,4 +970,209 @@ document.querySelectorAll(".navigation .nav-link").forEach(link => {
 
         this.classList.add("active");
     });
+});
+
+  // PAYFLOW DASHBOARD ANALYTICS
+let monthlyPayrollChart = null;
+let departmentEmployeeChart = null;
+
+// Load monthly payroll analytics
+async function loadMonthlyPayrollAnalytics() {
+    const response = await fetch(
+        `${API_BASE_URL}/analytics/monthly-payroll`
+    );
+
+    if (!response.ok) {
+        throw new Error("Failed to load monthly payroll analytics");
+    }
+
+    return await response.json();
+}
+
+// Load department-wise employee analytics
+async function loadDepartmentAnalytics() {
+    const response = await fetch(
+        `${API_BASE_URL}/analytics/department-employees`
+    );
+
+    if (!response.ok) {
+        throw new Error("Failed to load department analytics");
+    }
+
+    return await response.json();
+}
+
+// Load payroll summary
+async function loadDashboardPayrollSummary() {
+    const response = await fetch(
+        `${API_BASE_URL}/payroll-transactions`
+    );
+
+    if (!response.ok) {
+        throw new Error("Failed to load payroll summary");
+    }
+
+    const records = await response.json();
+
+    const totalTransactions = records.length;
+
+    const totalNetPay = records.reduce(
+        (total, record) => total + (Number(record.Net_pay) || 0),
+        0
+    );
+
+    document.getElementById(
+        "dashboardPayrollTransactions"
+    ).textContent = totalTransactions;
+
+    document.getElementById(
+        "dashboardTotalNetPay"
+    ).textContent = `₹${totalNetPay.toLocaleString("en-IN", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    })}`;
+}
+
+// Create monthly payroll chart
+function createMonthlyPayrollChart(records) {
+    const canvas = document.getElementById("monthlyPayrollChart");
+
+    if (!canvas || typeof Chart === "undefined") return;
+
+    const labels = records.map(
+        record => `${record.Month} ${record.Year}`
+    );
+
+    const values = records.map(
+        record => Number(record.total_net_pay) || 0
+    );
+
+    if (monthlyPayrollChart) {
+        monthlyPayrollChart.destroy();
+    }
+
+    monthlyPayrollChart = new Chart(canvas, {
+        type: "line",
+
+        data: {
+            labels: labels,
+
+            datasets: [{
+                label: "Monthly Net Payroll",
+                data: values,
+                borderWidth: 3,
+                tension: 0.3,
+                fill: false
+            }]
+        },
+
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+
+            plugins: {
+                legend: {
+                    display: true
+                }
+            },
+
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    ticks: {
+                        callback: value => "₹" +
+                            Number(value).toLocaleString("en-IN")
+                    }
+                }
+            }
+        }
+    });
+}
+
+// Create department employee chart
+function createDepartmentEmployeeChart(records) {
+    const canvas = document.getElementById(
+        "departmentEmployeeChart"
+    );
+
+    if (!canvas || typeof Chart === "undefined") return;
+
+    const labels = records.map(
+        record => record.department_name
+    );
+
+    const values = records.map(
+        record => Number(record.employee_count) || 0
+    );
+
+    if (departmentEmployeeChart) {
+        departmentEmployeeChart.destroy();
+    }
+
+    departmentEmployeeChart = new Chart(canvas, {
+        type: "bar",
+
+        data: {
+            labels: labels,
+
+            datasets: [{
+                label: "Number of Employees",
+                data: values,
+                borderWidth: 1
+            }]
+        },
+
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+
+            plugins: {
+                legend: {
+                    display: false
+                }
+            },
+
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    ticks: {
+                        precision: 0
+                    }
+                }
+            }
+        }
+    });
+}
+
+// Load all dashboard analytics
+async function loadDashboardAnalytics() {
+    try {
+        const [
+            monthlyRecords,
+            departmentRecords
+        ] = await Promise.all([
+            loadMonthlyPayrollAnalytics(),
+            loadDepartmentAnalytics(),
+            loadDashboardPayrollSummary()
+        ]);
+
+        createMonthlyPayrollChart(monthlyRecords);
+        createDepartmentEmployeeChart(departmentRecords);
+
+    } catch (error) {
+        console.error("Dashboard analytics error:", error);
+    }
+}
+
+// Initialize dashboard analytics
+document.addEventListener("DOMContentLoaded", function () {
+    loadDashboardAnalytics();
+
+    const refreshButton = document.getElementById("refreshButton");
+
+    if (refreshButton) {
+        refreshButton.addEventListener("click", function () {
+            loadDashboardAnalytics();
+        });
+    }
 });

@@ -6,6 +6,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PayFlow | HR Dashboard</title>
     <link rel="stylesheet" href="style.css">
+    <!-- Chart.js library -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>
+
+    <!-- PayFlow JavaScript -->
     <script src="script.js" defer></script>
 </head>
 <body>
@@ -118,6 +122,55 @@
                     </article>
                 </div>
             </section>
+                          
+<!-- Payroll Analytics -->
+<section class="section-block" id="payrollAnalytics">
+    <div class="section-heading">
+        <div>
+            <h2>Payroll Analytics</h2>
+            <p>Insights into payroll expenditure and workforce distribution.</p>
+        </div>
+    </div>
+
+    <!-- Payroll Summary -->
+    <div class="stats-grid">
+        <article class="stat-card">
+            <div class="stat-top">
+                <span>Total Payroll Transactions</span>
+                <span class="stat-icon purple">▤</span>
+            </div>
+            <h3 id="dashboardPayrollTransactions">—</h3>
+            <p class="stat-note">Total processed payroll records</p>
+        </article>
+
+        <article class="stat-card">
+            <div class="stat-top">
+                <span>Total Net Pay</span>
+                <span class="stat-icon green">₹</span>
+            </div>
+            <h3 id="dashboardTotalNetPay">—</h3>
+            <p class="stat-note">Combined net payroll amount</p>
+        </article>
+    </div>
+
+    <!-- Monthly Payroll Chart -->
+    <div class="content-card">
+        <h3>Monthly Payroll Expenditure</h3>
+        <p>Payroll expenditure across months.</p>
+        <div class="chart-container">
+            <canvas id="monthlyPayrollChart"></canvas>
+        </div>
+    </div>
+
+    <!-- Department Chart -->
+    <div class="content-card">
+        <h3>Department-wise Employee Distribution</h3>
+        <p>Number of employees in each department.</p>
+        <div class="chart-container">
+            <canvas id="departmentEmployeeChart"></canvas>
+        </div>
+    </div>
+</section>
 
             <!-- Add Employee Form -->
             <section class="section-block form-section" id="addEmployee">

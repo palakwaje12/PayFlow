@@ -37,11 +37,14 @@ class AttendanceCreate(BaseModel):
 
 class SalaryStructureCreate(BaseModel):
     Employee_ID: int
-    HRA: Decimal = Field(default=0, ge=0)
-    DA: Decimal = Field(default=0, ge=0)
-    PF_deduction: Decimal = Field(default=0, ge=0)
+
+    Basic_salary: Decimal = Field(gt=0)
+
+    HRA_percentage: Decimal = Field(default=40, ge=0, le=100)
+    DA_percentage: Decimal = Field(default=10, ge=0, le=100)
+    PF_percentage: Decimal = Field(default=12, ge=0, le=100)
+
     TAX_deduction: Decimal = Field(default=0, ge=0)
-    Net_salary: Decimal = Field(gt=0)
 
 class PayrollTransactionCreate(BaseModel):
     employee_ID: int
@@ -454,7 +457,7 @@ def create_salary_structure(salary: SalaryStructureCreate):
     try:
         cursor = connection.cursor()
 
-        # Check whether the employee exists
+        # Check whether employee exists
         cursor.execute(
             "SELECT employee_ID FROM Employee WHERE employee_ID = %s",
             (salary.Employee_ID,)
@@ -482,20 +485,41 @@ def create_salary_structure(salary: SalaryStructureCreate):
                 detail="A salary structure already exists for this employee."
             )
 
+        # Calculate salary components
+        basic_salary = salary.Basic_salary
+
+        hra = basic_salary * salary.HRA_percentage / Decimal("100")
+        da = basic_salary * salary.DA_percentage / Decimal("100")
+        pf = basic_salary * salary.PF_percentage / Decimal("100")
+
+        # Calculate gross and net salary
+        gross_salary = basic_salary + hra + da
+        net_salary = gross_salary - pf - salary.TAX_deduction
+
+        # Validate deductions
+        if net_salary <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Total deductions must be less than gross salary."
+            )
+
+        # Insert calculated salary into database
         cursor.execute(
             """
             INSERT INTO Salary_Structure
-                (Employee_ID, HRA, DA, PF_deduction,
-                 TAX_deduction, Net_salary)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            (Employee_ID, Basic_salary, HRA, DA,
+             PF_deduction, TAX_deduction, Gross_salary, Net_salary)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 salary.Employee_ID,
-                salary.HRA,
-                salary.DA,
-                salary.PF_deduction,
+                basic_salary,
+                hra,
+                da,
+                pf,
                 salary.TAX_deduction,
-                salary.Net_salary
+                gross_salary,
+                net_salary
             )
         )
 
@@ -505,11 +529,13 @@ def create_salary_structure(salary: SalaryStructureCreate):
             "message": "Salary structure created successfully.",
             "salary_ID": cursor.lastrowid,
             "Employee_ID": salary.Employee_ID,
-            "HRA": float(salary.HRA),
-            "DA": float(salary.DA),
-            "PF_deduction": float(salary.PF_deduction),
+            "Basic_salary": float(basic_salary),
+            "HRA": float(hra),
+            "DA": float(da),
+            "PF_deduction": float(pf),
             "TAX_deduction": float(salary.TAX_deduction),
-            "Net_salary": float(salary.Net_salary)
+            "Gross_salary": float(gross_salary),
+            "Net_salary": float(net_salary)
         }
 
     except HTTPException:
@@ -527,7 +553,6 @@ def create_salary_structure(salary: SalaryStructureCreate):
         if cursor is not None:
             cursor.close()
         connection.close()
-
 
 @app.get("/payroll-transactions")
 def get_payroll_transactions():
@@ -679,3 +704,105 @@ def create_payroll_transaction(
     finally:
         cursor.close()
         conn.close()
+
+
+@app.get("/analytics/monthly-payroll")
+def get_monthly_payroll():
+    connection = get_db_connection()
+
+    if connection is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not connect to the database."
+        )
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor(dictionary=True)
+
+        query = """
+            SELECT
+                Year,
+                Month,
+                SUM(Net_pay) AS total_net_pay
+            FROM Payroll_Transaction
+            GROUP BY Year, Month
+            ORDER BY Year, FIELD(
+                Month,
+                'January', 'February', 'March',
+                'April', 'May', 'June',
+                'July', 'August', 'September',
+                'October', 'November', 'December'
+            )
+        """
+
+        cursor.execute(query)
+        records = cursor.fetchall()
+
+        for record in records:
+            if record["total_net_pay"] is not None:
+                record["total_net_pay"] = float(
+                    record["total_net_pay"]
+                )
+
+        return records
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to fetch monthly payroll: {str(e)}"
+        )
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+@app.get("/analytics/department-employees")
+def get_department_employee_analytics():
+    connection = get_db_connection()
+
+    if connection is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not connect to the database."
+        )
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor(dictionary=True)
+
+        query = """
+            SELECT
+                d.department_ID,
+                d.department_name,
+                COUNT(e.employee_ID) AS employee_count
+            FROM Department d
+            LEFT JOIN Employee e
+                ON d.department_ID = e.department_ID
+            GROUP BY d.department_ID, d.department_name
+            ORDER BY d.department_ID
+        """
+
+        cursor.execute(query)
+        records = cursor.fetchall()
+
+        for record in records:
+            record["employee_count"] = int(
+                record["employee_count"]
+            )
+
+        return records
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to fetch department analytics: {str(e)}"
+        )
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
