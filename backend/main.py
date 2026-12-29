@@ -1,11 +1,12 @@
-from datetime import date
+import calendar
+from datetime import date,timedelta,datetime
 from fastapi.staticfiles import StaticFiles
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from backend.database import get_db_connection
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pydantic import BaseModel, Field
 
 app = FastAPI()
@@ -46,11 +47,28 @@ class SalaryStructureCreate(BaseModel):
 
     TAX_deduction: Decimal = Field(default=0, ge=0)
 
+
 class PayrollTransactionCreate(BaseModel):
     employee_ID: int
-    Month: str
+
+    Month: str = Field(
+        min_length=3,
+        max_length=15
+    )
+
     Year: int = Field(ge=2000, le=2100)
+
     Payment_date: date
+
+    @property
+    def Month_number(self):
+        try:
+            return datetime.strptime(self.Month.strip(), "%B").month
+        except ValueError:
+            raise ValueError(
+                "Month must be a valid full month name, e.g. December."
+            )
+
 
 
 @app.get("/")               #create a get request to check if the API is running
@@ -594,15 +612,25 @@ def get_payroll_transactions():
         conn.close()
 
 
+
 @app.post("/payroll-transactions", status_code=201)
 def create_payroll_transaction(
     transaction: PayrollTransactionCreate
 ):
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+
+    if conn is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not connect to the database."
+        )
+
+    cursor = None
 
     try:
-        # 1. Check whether the employee exists
+        cursor = conn.cursor(dictionary=True)
+
+        # 1. Check whether employee exists
         cursor.execute(
             """
             SELECT employee_ID
@@ -611,15 +639,14 @@ def create_payroll_transaction(
             """,
             (transaction.employee_ID,)
         )
-        employee = cursor.fetchone()
 
-        if not employee:
+        if not cursor.fetchone():
             raise HTTPException(
                 status_code=404,
-                detail="Employee not found"
+                detail="Employee not found."
             )
 
-        # 2. Fetch the employee's saved net salary
+        # 2. Fetch saved monthly net salary
         cursor.execute(
             """
             SELECT Net_salary
@@ -628,15 +655,104 @@ def create_payroll_transaction(
             """,
             (transaction.employee_ID,)
         )
+
         salary = cursor.fetchone()
 
         if not salary:
             raise HTTPException(
                 status_code=400,
-                detail="Salary structure not found for this employee"
+                detail="Salary structure not found for this employee."
             )
 
-        # 3. Prevent duplicate payroll for the same month and year
+        monthly_salary = Decimal(str(salary["Net_salary"]))
+
+        # 3. Calculate expected working days (Monday-Friday)
+        total_days = calendar.monthrange(
+            transaction.Year,
+            transaction.Month_number
+        )[1]
+
+        expected_dates = []
+
+        for day in range(1, total_days + 1):
+            current_date = date(
+                transaction.Year,
+                transaction.Month_number,
+                day
+            )
+
+            if current_date.weekday() < 5:
+                expected_dates.append(current_date)
+
+        working_days = len(expected_dates)
+
+        # 4. Fetch attendance for working days only
+        cursor.execute(
+            """
+            SELECT
+                COUNT(*) AS recorded_days,
+                SUM(CASE WHEN LOWER(TRIM(Status)) = 'present'
+                    THEN 1 ELSE 0 END) AS present_days,
+                SUM(CASE WHEN LOWER(TRIM(Status)) = 'absent'
+                    THEN 1 ELSE 0 END) AS absent_days,
+                SUM(CASE WHEN LOWER(TRIM(Status)) = 'leave'
+                    THEN 1 ELSE 0 END) AS unpaid_leave_days
+            FROM Attendance
+            WHERE employee_ID = %s
+              AND attendance_data >= %s
+              AND attendance_data < %s
+              AND WEEKDAY(attendance_data) < 5
+            """,
+            (
+                transaction.employee_ID,
+                date(transaction.Year, transaction.Month_number, 1),
+                date(
+                    transaction.Year + (transaction.Month_number // 12),
+                    (transaction.Month_number % 12) + 1,
+                    1
+                )
+            )
+        )
+
+        attendance = cursor.fetchone()
+
+        recorded_days = int(attendance["recorded_days"] or 0)
+
+        # 5. Reject incomplete attendance
+        if recorded_days != working_days:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Attendance incomplete. Expected {working_days} "
+                    f"working-day records but found {recorded_days}. "
+                    "Complete attendance before generating payroll."
+                )
+            )
+
+        # 6. Calculate unpaid days
+        absent_days = int(attendance["absent_days"] or 0)
+        leave_days = int(attendance["unpaid_leave_days"] or 0)
+
+        unpaid_days = absent_days + leave_days
+
+        # 7. Calculate attendance deduction
+        daily_salary = monthly_salary / Decimal(working_days)
+
+        attendance_deduction = (
+            daily_salary * Decimal(unpaid_days)
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+
+        final_net_pay = (
+            monthly_salary - attendance_deduction
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+
+        # 8. Prevent duplicate payroll
         cursor.execute(
             """
             SELECT payroll_id
@@ -653,27 +769,37 @@ def create_payroll_transaction(
             )
         )
 
-        existing = cursor.fetchone()
-
-        if existing:
+        if cursor.fetchone():
             raise HTTPException(
                 status_code=409,
-                detail="Payroll already exists for this employee, month and year"
+                detail="Payroll already exists for this employee, month and year."
             )
 
-        # 4. Insert the new payroll transaction
+        # 9. Save payroll transaction
         cursor.execute(
             """
             INSERT INTO Payroll_Transaction
-                (employee_ID, Month, Year, Payment_date, Net_pay)
-            VALUES (%s, %s, %s, %s, %s)
+            (
+                employee_ID,
+                Month,
+                Year,
+                Payment_date,
+                Net_pay,
+                Working_days,
+                Unpaid_days,
+                Attendance_deduction
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 transaction.employee_ID,
                 transaction.Month.strip().title(),
                 transaction.Year,
                 transaction.Payment_date,
-                salary["Net_salary"]
+                final_net_pay,
+                working_days,
+                unpaid_days,
+                attendance_deduction
             )
         )
 
@@ -681,13 +807,20 @@ def create_payroll_transaction(
         conn.commit()
 
         return {
-            "message": "Payroll transaction created successfully",
+            "message": "Attendance-based payroll generated successfully.",
             "payroll_id": new_payroll_id,
             "employee_ID": transaction.employee_ID,
             "Month": transaction.Month.strip().title(),
             "Year": transaction.Year,
-            "Payment_date": transaction.Payment_date,
-            "Net_pay": float(salary["Net_salary"])
+            "Working_days": working_days,
+            "Recorded_days": recorded_days,
+            "Present_days": int(attendance["present_days"] or 0),
+            "Absent_days": absent_days,
+            "Unpaid_leave_days": leave_days,
+            "Unpaid_days": unpaid_days,
+            "Monthly_net_salary": float(monthly_salary),
+            "Attendance_deduction": float(attendance_deduction),
+            "Net_pay": float(final_net_pay)
         }
 
     except HTTPException:
@@ -698,13 +831,13 @@ def create_payroll_transaction(
         conn.rollback()
         raise HTTPException(
             status_code=500,
-            detail=str(e)
+            detail=f"Failed to generate payroll: {str(e)}"
         )
 
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
         conn.close()
-
 
 @app.get("/analytics/monthly-payroll")
 def get_monthly_payroll():
@@ -801,6 +934,173 @@ def get_department_employee_analytics():
             status_code=500,
             detail=f"Failed to fetch department analytics: {str(e)}"
         )
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+@app.get("/attendance-summary/{employee_id}/{year}/{month}")
+def get_attendance_summary(
+    employee_id: int,
+    year: int,
+    month: int
+):
+    if month < 1 or month > 12:
+        raise HTTPException(
+            status_code=400,
+            detail="Month must be between 1 and 12."
+        )
+
+    connection = get_db_connection()
+
+    if connection is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not connect to the database."
+        )
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor(dictionary=True)
+
+        # Check employee
+        cursor.execute(
+            "SELECT employee_ID FROM Employee WHERE employee_ID = %s",
+            (employee_id,)
+        )
+
+        if cursor.fetchone() is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Employee not found."
+            )
+
+        # Get attendance summary
+        cursor.execute(
+            """
+            SELECT
+                COUNT(*) AS total_recorded_days,
+                SUM(CASE WHEN LOWER(Status) = 'present' THEN 1 ELSE 0 END)
+                    AS present_days,
+                SUM(CASE WHEN LOWER(Status) = 'absent' THEN 1 ELSE 0 END)
+                    AS absent_days,
+                SUM(CASE WHEN LOWER(Status) = 'leave' THEN 1 ELSE 0 END)
+                    AS unpaid_leave_days
+            FROM Attendance
+            WHERE employee_ID = %s
+              AND YEAR(attendance_data) = %s
+              AND MONTH(attendance_data) = %s
+            """,
+            (employee_id, year, month)
+        )
+
+        summary = cursor.fetchone()
+
+        return {
+            "employee_ID": employee_id,
+            "year": year,
+            "month": month,
+            "total_recorded_days": summary["total_recorded_days"],
+            "present_days": summary["present_days"],
+            "absent_days": summary["absent_days"],
+            "unpaid_leave_days": summary["unpaid_leave_days"]
+        }
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+@app.get("/attendance-completeness/{employee_id}/{year}/{month}")
+def check_attendance_completeness(
+    employee_id: int,
+    year: int,
+    month: int
+):
+    if month < 1 or month > 12:
+        raise HTTPException(
+            status_code=400,
+            detail="Month must be between 1 and 12."
+        )
+
+    if year < 2000 or year > 2100:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid year."
+        )
+
+    connection = get_db_connection()
+
+    if connection is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not connect to the database."
+        )
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor(dictionary=True)
+
+        # Check employee
+        cursor.execute(
+            "SELECT employee_ID FROM Employee WHERE employee_ID = %s",
+            (employee_id,)
+        )
+
+        if cursor.fetchone() is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Employee not found."
+            )
+
+        # Get all attendance dates for the selected month
+        cursor.execute(
+            """
+            SELECT attendance_data
+            FROM Attendance
+            WHERE employee_ID = %s
+              AND YEAR(attendance_data) = %s
+              AND MONTH(attendance_data) = %s
+            """,
+            (employee_id, year, month)
+        )
+
+        recorded_dates = {
+            row["attendance_data"]
+            for row in cursor.fetchall()
+        }
+
+        # Generate expected working days (Monday-Friday)
+        total_days = calendar.monthrange(year, month)[1]
+        expected_dates = []
+
+        for day in range(1, total_days + 1):
+            current_date = date(year, month, day)
+
+            if current_date.weekday() < 5:
+                expected_dates.append(current_date)
+
+        # Find missing dates
+        missing_dates = [
+            current_date.isoformat()
+            for current_date in expected_dates
+            if current_date not in recorded_dates
+        ]
+
+        return {
+            "employee_ID": employee_id,
+            "year": year,
+            "month": month,
+            "expected_working_days": len(expected_dates),
+            "recorded_working_days": len(expected_dates) - len(missing_dates),
+            "missing_dates": missing_dates,
+            "attendance_complete": len(missing_dates) == 0
+        }
 
     finally:
         if cursor is not None:
